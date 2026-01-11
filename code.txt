@@ -1,0 +1,573 @@
+# setup.py:
+
+
+
+# cli\__init__.py:
+
+
+
+# cli\master.py:
+
+
+
+# cli\worker.py:
+
+
+
+# common\__init__.py:
+"""
+Shared models, protocols, serialization utilities, and exceptions
+used by both Master and Worker components.
+"""
+
+
+# common\exceptions.py:
+class DistributedTaskQueueError(Exception):
+    """Base exception for the task queue system."""
+    pass
+class JobNotFoundError(DistributedTaskQueueError):
+    pass
+class InvalidJobStateError(DistributedTaskQueueError):
+    pass
+class WorkerUnavailableError(DistributedTaskQueueError):
+    pass
+class RetryLimitExceededError(DistributedTaskQueueError):
+    pass
+class ProtocolError(DistributedTaskQueueError):
+    pass
+
+
+# common\models.py:
+from enum import Enum
+from dataclasses import dataclass, field
+from typing import Any, Optional
+import time
+class JobStatus(Enum):
+    SUBMITTED = "SUBMITTED"
+    QUEUED = "QUEUED"
+    ASSIGNED = "ASSIGNED"
+    RUNNING = "RUNNING"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+    RETRY_QUEUED = "RETRY_QUEUED"
+    DEAD_LETTER = "DEAD_LETTER"
+class WorkStatus(Enum):
+    ACTIVE = "ACTIVE"
+    DEAD = "DEAD"
+@dataclass
+class Job:
+    job_id: str
+    payload: Any
+    status: JobStatus = JobStatus.SUBMITTED
+    retries: int = 0
+    max_retries: int = 3
+    assigned_worker: Optional[str] = None
+    created_at: float = field(default_factory=time.time)
+    updated_at: float = field(default_factory=time.time)
+@dataclass
+class Worker:
+    worker_id: str
+    status: WorkStatus = WorkStatus.ACTIVE
+    last_heartbeat: float = field(default_factory=time.time)
+
+
+# common\protocol.py:
+from enum import Enum
+class MessageType(Enum):
+    REGISTER_WORKER = "REGISTER_WORKER"
+    HEARTBEAT = "HEARTBEAT"
+    REQUEST_TASK = "REQUEST_TASK"
+    TASK_ASSIGNMENT = "TASK_ASSIGNMENT"
+    TASK_RESULT = "TASK_RESULT"
+    SUBMIT_JOB = "SUBMIT_JOB"
+class TaskResult(Enum):
+    SUCCESS = "SUCCESS"
+    FAILURE = "FAILURE"
+
+
+# common\serialization.py:
+import json
+from dataclasses import asdict, is_dataclass
+def serialize(obj) -> str:
+    if is_dataclass(obj):
+        obj = asdict(obj)
+    return json.dumps(obj)
+def deserialize(data: str):
+    return json.loads(data)
+
+
+# config\__init__.py:
+"""
+Centralized configuration package for the Distributed Task Queue.
+"""
+from .settings import Settings
+
+
+# config\settings.py:
+import os
+class Settings:
+    """
+    Central configuration for the Distributed Task Queue.
+    """
+    ENV = os.getenv("DIQ_ENV", "development")
+    MASTER_HOST = os.getenv("DIQ_MASTER_HOST", "127.0.0.1")
+    MASTER_PORT = int(os.getenv("DIQ_MASTER_PORT", "8000"))
+    WORKER_CONCURRENCY = int(os.getenv("DIQ_WORKER_CONCURRENCY", "4"))
+    WORKER_HEARTBEAT_INTERVAL = int(
+        os.getenv("DIQ_WORKER_HEARTBEAT_INTERVAL", "5")
+    )
+    MAX_RETRIES = int(os.getenv("DIQ_MAX_RETRIES", "3"))
+    RETRY_BACKOFF_SECONDS = int(
+        os.getenv("DIQ_RETRY_BACKOFF_SECONDS", "2")
+    )
+    TASK_EXECUTION_TIMEOUT = int(
+        os.getenv("DIQ_TASK_EXECUTION_TIMEOUT", "30")
+    )
+    WORKER_DEAD_TIMEOUT = int(
+        os.getenv("DIQ_WORKER_DEAD_TIMEOUT", "30")
+    )
+    STATE_BACKEND = os.getenv(
+        "DIQ_STATE_BACKEND", "memory"                        
+    )
+    LOG_LEVEL = os.getenv("DIQ_LOG_LEVEL", "INFO")
+
+
+# examples\batch_tasks.py:
+
+
+
+# examples\failing_task.py:
+
+
+
+# examples\simple_task.py:
+
+
+
+# master\__init__.py:
+"""
+Master node responsible for job scheduling, worker coordination,
+and task dispatch
+"""
+
+
+# master\api.py:
+from common.models import Job
+from master.scheduler import Scheduler
+class MasterAPI:
+    """
+    API layer for external clients.
+    """
+    def __init__(self, scheduler: Scheduler):
+        self.scheduler = scheduler
+    def submit_job(self, job_id, payload):
+        job = Job(job_id=job_id, payload=payload)
+        self.scheduler.submit_job(job)
+        return {"status": "accepted", "job_id": job_id}
+
+
+# master\dispatcher.py:
+from common.protocol import MessageType
+class Dispatcher:
+    """
+    Sends jobs to workers over the chosen transport.
+    """
+    def __init__(self, worker_registry):
+        self.worker_registry = worker_registry
+    def dispatch(self, job):
+        worker = self.worker_registry.select_worker()
+        if not worker:
+            return False
+        return True
+
+
+# master\master_server.py:
+from master.scheduler import Scheduler
+from master.dispatcher import Dispatcher
+from master.worker_registry import WorkerRegistry
+from master.retry_manager import RetryManager
+class MasterServer:
+    """
+    Coordinates all master-side components.
+    """
+    def __init__(self):
+        self.worker_registry = WorkerRegistry()
+        self.scheduler = Scheduler(self.worker_registry)
+        self.disptcher = Dispatcher(self.worker_registry)
+        self.retry_manager = RetryManager()
+    def start(self):
+        """
+        Starts the master process and background services.
+        """
+        self.scheduler.start()
+        self.retry_manager.start()
+
+
+# master\retry_manager.py:
+import time
+from common.models import JobStatus
+class RetryManager:
+    """
+    Manages retrying failed jobs.
+    """
+    def __init__(self):
+        self.retry_queue = []
+    def schedule_retry(self, job):
+        job.status = JobStatus.RETRY_QUEUED
+        self.retry_queue.append(job)
+    def start(self):
+        """
+        Background retry loop.
+        """
+        pass
+
+
+# master\scheduler.py:
+from common.models import Job, JobStatus
+class Scheduler:
+    """
+    Responsible for selecting jobs and assigning them to workers.
+    """
+    def __init__(self, worker_registry):
+        self.worker_registry = worker_registry
+        self.pending_jobs = []
+    def submit_job(self, job: Job):
+        job.status = JobStatus.QUEUED
+        self.pending_jobs.append(job)
+    def start(self):
+        """
+        Background scheduling loop.
+        """
+        pass
+    def select_next_job(self):
+        if not self.pending_jobs:
+            return None
+        return self.pending_jobs.pop(0)
+
+
+# master\worker_registry.py:
+import time
+from common.models import Worker, WorkStatus
+class WorkerRegistry:
+    """
+    Maintains worker state and availability.
+    """
+    def __init__(self):
+        self.workers = {}
+    def register_worker(self, worker_id):
+        self.workers[worker_id] = Worker(worker_id)
+    def heartbeat(self, worker_id):
+        if worker_id in self.workers:
+            self.workers[worker_id].last_heartbeat = time.time()
+    def select_worker(self):
+        for worker in self.workers.values():
+            if worker.status == WorkStatus.ACTIVE:
+                return worker
+        return None
+
+
+# networking\__init__.py:
+"""
+Networking layer providing REST and socket-based transports.
+"""
+
+
+# networking\rest\__init__.py:
+"""
+REST-based networking implementation.
+"""
+
+
+# networking\rest\client.py:
+class RestClient:
+    """
+    REST client used to communicate with remote services.
+    """
+    def __init__(self, base_url):
+        self.base_url = base_url
+    def post(self, path, payload):
+        pass
+    def get(self, path):
+        pass
+
+
+# networking\rest\server.py:
+class RestServer:
+    """
+    HTTP server for handling REST requests.
+    """
+    def __init__(self, host, port, handler):
+        self.host = host
+        self.port = port
+        self.handler = handler
+    def start(self):
+        """
+        Start REST server loop.
+        """
+        pass
+
+
+# networking\socket\__init__.py:
+"""
+Socket-based networking implementation.
+"""
+
+
+# networking\socket\client.py:
+class SocketClient:
+    """
+    TCP socket client for persistent communication.
+    """
+    def __init__(self, host, port):
+        self.host = host
+        self.port = port
+    def connect(self):
+        pass
+    def send(self, message):
+        pass
+    def receive(self):
+        pass
+
+
+# networking\socket\server.py:
+class SocketServer:
+    """
+    TCP socket server for worker communication.
+    """
+    def __init__(self, host, port, handler):
+        self.host = host
+        self.port = port
+        self.handler = handler
+    def start(self):
+        """
+        Accept connections and handle messages.
+        """
+        pass
+
+
+# storage\__init__.py:
+"""
+Storage backends for persisting jobs and worker state.
+"""
+from storage.base import BaseStore
+
+
+# storage\base.py:
+from abc import ABC, abstractmethod
+from typing import Optional, List
+from common.models import Job, Worker
+class BaseStore(ABC):
+    """
+    Abstract interface for state storage backends.
+    """
+    @abstractmethod
+    def save_job(self, job: Job) -> None:
+        pass
+    @abstractmethod
+    def get_job(self, job_id: str) -> Optional[Job]:
+        pass
+    @abstractmethod
+    def list_jobs(self) -> List[Job]:
+        pass
+    @abstractmethod
+    def update_job(self, job: Job) -> None:
+        pass
+    @abstractmethod
+    def save_worker(self, worker: Worker) -> None:
+        pass
+    @abstractmethod
+    def get_worker(self, worker_id: str) -> Optional[Worker]:
+        pass
+    @abstractmethod
+    def list_workers(self) -> List[Worker]:
+        pass
+
+
+# storage\memory_store.py:
+from storage.base import BaseStore
+class MemoryStore(BaseStore):
+    """
+    In-memory storage backend.
+    """
+    def __init__(self):
+        self.jobs = {}
+        self.workers = {}
+    def save_job(self, job):
+        self.jobs[job.job_id] = job
+    def list_jobs(self):
+        return list(self.jobs.values())
+    def update_job(self, job):
+        self.jobs[job.job_id] = job
+    def save_worker(self, worker):
+        self.workers[worker.worker_id] = worker
+    def get_worker(self, worker_id):
+        return self.workers.get(worker_id)
+    def list_workers(self):
+        return list(self.workers.values())
+
+
+# storage\redis_store.py:
+from storage.base import BaseStore
+class RedisStore(BaseStore):
+    """
+    Redis-backed storage backend.
+    """
+    def __init__(self, redis_client):
+        self.redis_client = redis_client
+    def _initialize_schema(self):
+        pass
+    def save_job(self, job):
+        pass
+    def get_job(self, job_id):
+        pass
+    def list_jobs(self):
+        pass
+    def update_job(self, job):
+        pass
+    def save_worker(self, worker):
+        pass
+    def get_worker(self, worker_id):
+        pass
+    def list_workers(self):
+        pass
+
+
+# storage\sqlite_store.py:
+from storage.base import BaseStore
+class SQLiteStore(BaseStore):
+    """
+    SQLite-backed storage backend.
+    """
+    def __init__(self, db_path):
+        self.db_path = db_path
+        self._initialize_schema()
+    def _initialize_schema(self):
+        pass
+    def save_job(self, job):
+        pass
+    def get_job(self, job_id):
+        pass
+    def list_jobs(self):
+        pass
+    def update_job(self, job):
+        pass
+    def save_worker(self, worker):
+        pass
+    def get_worker(self, worker_id):
+        pass
+    def list_workers(self):
+        pass
+
+
+# tests\__init__.py:
+
+
+
+# tests\test_integration.py:
+
+
+
+# tests\test_job_lifecycle.py:
+
+
+
+# tests\test_retry_manager.py:
+
+
+
+# tests\test_scheduler.py:
+
+
+
+# tests\test_worker_registry.py:
+
+
+
+# utils\__init__.py:
+"""
+Shared utility helpers used across the distributed task queue
+"""
+
+
+# utils\concurrency.py:
+import threading
+class StoppableThread(threading.Thread):
+    """
+    Thread with cooperative shutdown support.
+    """
+    def __init__(self, target, name=None):
+        super().__init__(name=name)
+        self._stop_event = threading.Event()
+        self._target = target
+    def run(self):
+        self._target(self._stop_event)
+    def stop(self):
+        self._stop_event.set()
+    def stopped(self):
+        return self._stop_event.is_set()
+
+
+# utils\logger.py:
+import logging
+class Logger:
+    """
+    Thin wrapper around Python's logging module.
+    """
+    def __init__(self, name: str, level: str = "INFO"):
+        self.logger = logging.getLogger(name)
+        self.logger.setLevel(level)
+        if not self.logger.handlers:
+            handler = logging.StreamHandler()
+            formatter = logging.Formatter(
+                "[%(asctime)s] [%(levelname)s] %(name)s: %(message)s"
+            )
+            handler.setFormatter(formatter)
+            self.logger.addHandler(handler)
+    def info(self, message: str):
+        self.logger.info(message)
+    def warning(self, message: str):
+        self.logger.warning(message)
+    def error(self, message: str):
+        self.logger.error(message)
+    def debug(self, message: str):
+        self.logger.debug(message)
+
+
+# utils\time_utils.py:
+import time
+def now() -> float:
+    """
+    Returns current time in seconds since apoch.
+    """
+    return time.time()
+def sleep(seconds: float):
+    """
+    Wrapper around time.sleep for easier mocking.
+    """
+    time.sleep(seconds)
+
+
+# worker\__init__.py:
+
+
+
+# worker\executor.py:
+
+
+
+# worker\heartbeat.py:
+
+
+
+# worker\local_queue.py:
+
+
+
+# worker\result_reporter.py:
+
+
+
+# worker\worker_client.py:
+
+
+
