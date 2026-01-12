@@ -36,3 +36,21 @@
 # imports
 # --------------------------------------------------
 
+
+# --------------------------------------------------
+# imports
+# --------------------------------------------------
+class ResultReporter:
+    """
+    Reports task results back to the Master.
+    """
+
+    def __init__(self, client, retry_manager):
+        self.client = client
+        self.retry_manager = retry_manager
+    
+    def report(self, result):
+        """
+        Report result with retry support.
+        """
+        pass

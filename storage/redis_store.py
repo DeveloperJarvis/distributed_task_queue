@@ -35,7 +35,9 @@
 # --------------------------------------------------
 # imports
 # --------------------------------------------------
+import json
 from storage.base import BaseStore
+from common.models import Job, Worker
 
 
 # --------------------------------------------------
@@ -47,13 +49,13 @@ class RedisStore(BaseStore):
     """
 
     def __init__(self, redis_client):
-        self.redis_client = redis_client
+        self.redis = redis_client
     
     def _initialize_schema(self):
         pass
 
     def save_job(self, job):
-        pass
+        key = f"job:{job.job_id}"
 
     def get_job(self, job_id):
         pass

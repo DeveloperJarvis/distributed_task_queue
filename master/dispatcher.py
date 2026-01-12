@@ -35,7 +35,8 @@
 # --------------------------------------------------
 # imports
 # --------------------------------------------------
-from common.protocol import MessageType
+from common.models import JobStatus
+from utils.logger import Logger
 
 
 # --------------------------------------------------
@@ -47,12 +48,18 @@ class Dispatcher:
     """
 
     def __init__(self, worker_registry):
+        self.log = Logger("Dispatcher")
         self.worker_registry = worker_registry
     
     def dispatch(self, job):
         worker = self.worker_registry.select_worker()
         if not worker:
+            self.log.warning("No active worker found")
             return False
         
         # Send TASK_ASSIGNEMENT to worker
+        job.assigned_worker = worker.worker_id
+        job.status = JobStatus.RUNNING
+        worker.enqueue(job)
+        self.log.info(f"Assigned job {job.job_id} to worker {worker.worker_id}")
         return True

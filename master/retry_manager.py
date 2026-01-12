@@ -51,11 +51,15 @@ class RetryManager:
         self.retry_queue = []
     
     def schedule_retry(self, job):
+        if job.retries >= job.max_retries:
+            job.status = JobStatus.DEAD_LETTER
+            return
+
+        job.retries += 1
         job.status = JobStatus.RETRY_QUEUED
         self.retry_queue.append(job)
     
-    def start(self):
-        """
-        Background retry loop.
-        """
-        pass
+    def process(self, scheduler):
+        for job in list(self.retry_queue):
+            self.retry_queue.remove(job)
+            scheduler.submit_job(job)

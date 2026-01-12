@@ -35,18 +35,39 @@
 # --------------------------------------------------
 # imports
 # --------------------------------------------------
+import threading
+import traceback
+from common.models import JobStatus
+from utils.logger import Logger
 
 
 # --------------------------------------------------
-# imports
+# worker executor
 # --------------------------------------------------
-class TaskExecutor:
+class WorkerExecutor(threading.Thread):
     """
     Executes tasks received from the Master.
     """
 
-    def execute(self, task):
-        """
-        Execute a task and return the result.
-        """
-        pass
+    def __init__(self, worker):
+        super().__init__(daemon=True)
+        self.log = Logger(f"WorkerExecutor[{worker.worker_id}]")
+        self.worker = worker
+    
+    def run(self):
+        while True:
+            job = self.worker.queue.get()
+            if not job:
+                continue
+
+            try:
+                self.log.info(f"Executing job {job.job_id}")
+                job.status = JobStatus.RUNNING
+                result = job.payload()
+                job.result = result
+                job.status = JobStatus.COMPLETED
+                self.log.info(f"Job {job.job_id} finished")
+            except Exception:
+                job.error = traceback.format_exc()
+                job.status = JobStatus.FAILED
+                self.log.error(f"Job {job.job_id} failed\n{job.error}")

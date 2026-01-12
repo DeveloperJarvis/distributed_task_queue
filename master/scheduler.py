@@ -35,7 +35,9 @@
 # --------------------------------------------------
 # imports
 # --------------------------------------------------
+import time
 from common.models import Job, JobStatus
+from utils.logger import Logger
 
 
 # --------------------------------------------------
@@ -47,18 +49,21 @@ class Scheduler:
     """
 
     def __init__(self, worker_registry):
+        self.log = Logger("Scheduler")
         self.worker_registry = worker_registry
         self.pending_jobs = []
+        self.running = False
     
     def submit_job(self, job: Job):
         job.status = JobStatus.QUEUED
         self.pending_jobs.append(job)
+        self.log.debug(f"Job queued: {job.job_id}")
     
     def start(self):
-        """
-        Background scheduling loop.
-        """
-        pass
+        self.running = True
+    
+    def stop(self):
+        self.running = False
 
     def select_next_job(self):
         if not self.pending_jobs:

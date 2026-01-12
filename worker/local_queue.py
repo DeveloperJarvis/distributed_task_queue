@@ -35,25 +35,28 @@
 # --------------------------------------------------
 # imports
 # --------------------------------------------------
-from queue import Queue
+import queue
 
 
 # --------------------------------------------------
-# local task queue
+# local queue
 # --------------------------------------------------
-class LocalTaskQueue:
+class LocalQueue:
     """
     Thread-safe local task buffer.
     """
 
-    def __init__(self, max_size=100):
-        self.queue = Queue(maxsize=max_size)
+    def __init__(self):
+        self.queue = queue.Queue()
     
-    def put(self, task):
-        self.queue.put(task)
+    def put(self, job):
+        self.queue.put(job)
     
-    def get(self):
-        return self.queue.get()
+    def get(self, timeout=1):
+        try:
+            return self.queue.get(timeout=timeout)
+        except queue.Empty:
+            return None
 
     def size(self):
         return self.queue.qsize()

@@ -36,6 +36,20 @@
 # imports
 # --------------------------------------------------
 import logging
+import os
+
+
+def setup_logging(logfile_path: str, level: str = "INFO"):
+    os.makedirs(os.path.dirname(logfile_path), exist_ok=True)
+
+    logging.basicConfig(
+        level=level,
+        format="[%(asctime)s] [%(levelname)s] %(name)s: %(message)s",
+        handlers=[
+            logging.FileHandler(logfile_path),
+            logging.StreamHandler(),
+        ]
+    )
 
 
 # --------------------------------------------------
@@ -46,17 +60,8 @@ class Logger:
     Thin wrapper around Python's logging module.
     """
 
-    def __init__(self, name: str, level: str = "INFO"):
+    def __init__(self, name: str):
         self.logger = logging.getLogger(name)
-        self.logger.setLevel(level)
-
-        if not self.logger.handlers:
-            handler = logging.StreamHandler()
-            formatter = logging.Formatter(
-                "[%(asctime)s] [%(levelname)s] %(name)s: %(message)s"
-            )
-            handler.setFormatter(formatter)
-            self.logger.addHandler(handler)
         
     def info(self, message: str):
         self.logger.info(message)

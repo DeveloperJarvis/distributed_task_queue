@@ -35,4 +35,22 @@
 # --------------------------------------------------
 # imports
 # --------------------------------------------------
+import time
 
+
+# --------------------------------------------------
+# heartbeat
+# --------------------------------------------------
+class Heartbeat:
+    """
+    Sends periodic heartbeat messages to the Master
+    """
+
+    def __init__(self, client, interval=5):
+        self.client = client
+        self.interval = interval
+    
+    def run(self, stop_event):
+        while not stop_event.is_set():
+            self.client.send_heartbeat()
+            time.sleep(self.interval)

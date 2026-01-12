@@ -35,34 +35,77 @@
 # --------------------------------------------------
 # imports
 # --------------------------------------------------
+import uuid
+from worker.local_queue import LocalQueue
+from worker.executor import WorkerExecutor
+from common.models import Worker
+import threading
+import time
+from config.settings import Settings
+from utils.logger import Logger
 
 
 # --------------------------------------------------
-# imports
+# worker client
 # --------------------------------------------------
-class WorkerClient:
+class WorkerClient(Worker):
     """
     Handles communication with the Master node.
     """
 
-    def __init__(self, transport, worker_id):
-        self.transport = transport
-        self.worker_id = worker_id
+    def __init__(self):
+        super().__init__(worker_id=str(uuid.uuid4()))
+        self.queue = LocalQueue()
+        self.executor = WorkerExecutor(self)
+        self.log = Logger(f"WorkerClient[{self.worker_id}]")
+        self._heartbeat_thread = None
+        self._running = False
+        self.executors = [
+            WorkerExecutor(self)
+            for _ in range(Settings.WORKER_CONCURRENCY)
+        ]
     
-    def register(self):
+    def register(self, master):
         """
         Register worker with the Master.
         """
-        pass
+        master.register_worker(self)
 
     def fetch_task(self):
         """
         Request a new task from the Master.
         """
-        pass
+        return None     # push-based model
 
     def report_result(self, result):
         """
         Send task execution result.
         """
-        pass
+        pass    # handled via shared Job object
+
+    def start(self, master=None):
+        self._running = True
+        self.executor.start()
+
+        for exe in self.executors:
+            exe.start()
+
+        if master:
+            self._heartbeat_thread = threading.Thread(
+                target=self._heartbeat_loop,
+                args=(master,),
+                daemon=True,
+            )
+            self._heartbeat_thread.start()
+    
+    def enqueue(self, job):
+        self.queue.put(job)
+    
+    def send_heartbeat(self, master):
+        master.worker_registry.heartbeat(self.worker_id)
+        self.log.debug("Hearbeat send")
+    
+    def _heartbeat_loop(self, master):
+        while self._running:
+            self.send_heartbeat(master)
+            time.sleep(Settings.WORKER_HEARTBEAT_INTERVAL)

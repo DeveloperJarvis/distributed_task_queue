@@ -35,4 +35,47 @@
 # --------------------------------------------------
 # imports
 # --------------------------------------------------
+import os
+import sys
+import time
+import threading
+
+# PROJECT_ROOT = os.path.abspath(
+#     os.path.join(os.path.dirname(__file__), "..")
+# )
+# sys.path.insert(0, PROJECT_ROOT)
+
+from utils.logger import setup_logging
+from config.settings import Settings
+
+PROJECT_DIR = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "..")
+)
+logfile_path = os.path.join(PROJECT_DIR, "logs", "dtq.log")
+
+setup_logging(logfile_path, Settings.LOG_LEVEL)
+
+from master.master_server import MasterServer
+from worker.worker_client import WorkerClient
+from common.models import Job
+
+
+def task():
+    return "hello world"
+
+master = MasterServer()
+
+worker = WorkerClient()
+worker.start(master)
+master.register_worker(worker)
+
+threading.Thread(target=master.start, daemon=True).start()
+
+job = Job(job_id="job1", payload=task)
+master.submit_job(job)
+
+time.sleep(0.5)
+
+print("STATUS: ", job.status)
+print("RESULT: ", getattr(job, "result", None))
 

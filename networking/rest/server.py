@@ -35,6 +35,9 @@
 # --------------------------------------------------
 # imports
 # --------------------------------------------------
+from common.models import Job
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
 
 
 # --------------------------------------------------
@@ -45,13 +48,42 @@ class RestServer:
     HTTP server for handling REST requests.
     """
 
-    def __init__(self, host, port, handler):
+    def __init__(self, host, port, master):
         self.host = host
         self.port = port
-        self.handler = handler
+        self.master = master
+        self.server = HTTPServer((host, port), self._handler())
+    
+    def _handler(self):
+        master = self.master
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                if self.path == "/submit":
+                    length = int(self.headers["Content-Length"])
+                    body = json.loads(self.rfile.read(length))
+                    job = Job(
+                        job_id=body["job_id"],
+                        payload=lambda: body["payload"]
+                    )
+                
+            def do_GET(self):
+                if self.path.startswith("/job/"):
+                    job_id = self.path.split("/")[-1]
+                    job = master.store.get_job(job_id)
+                    self._send(job.__dict__ if job else 
+                               {"error": "not found"})
+            
+            def _send(self, data):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps(data).encode())
+        
+        return Handler
     
     def start(self):
         """
         Start REST server loop.
         """
-        pass
+        self.server.serve_forever()

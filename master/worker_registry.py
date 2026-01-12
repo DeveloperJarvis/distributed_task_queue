@@ -37,6 +37,8 @@
 # --------------------------------------------------
 import time
 from common.models import Worker, WorkStatus
+from utils.logger import Logger
+from config.settings import Settings
 
 
 # --------------------------------------------------
@@ -48,17 +50,34 @@ class WorkerRegistry:
     """
 
     def __init__(self):
+        self.log = Logger("WorkerRegistry")
         self.workers = {}
     
-    def register_worker(self, worker_id):
-        self.workers[worker_id] = Worker(worker_id)
+    def register_worker(self, worker):
+        self.workers[worker.worker_id] = worker
+        self.log.info(f"Worker registered: {worker.worker_id}")
     
     def heartbeat(self, worker_id):
-        if worker_id in self.workers:
-            self.workers[worker_id].last_heartbeat = time.time()
+        worker = self.workers.get(worker_id)
+        if worker:
+            worker.last_heartbeat = time.time()
+            self.log.debug(f"Heartbeat received from {worker_id}")
     
     def select_worker(self):
         for worker in self.workers.values():
             if worker.status == WorkStatus.ACTIVE:
                 return worker
         return None
+    
+    def reap_dead_workers(self):
+        now = time.time()
+        dead = []
+        for worker in self.workers.values():
+            if (
+                worker.status == WorkStatus.ACTIVE
+                and now - worker.last_heartbeat > Settings.WORKER_DEAD_TIMEOUT
+            ):
+                worker.status = WorkStatus.DEAD
+                dead.append(worker.worker_id)
+                self.log.warning(f"Worker marked DEAD: {worker.worker_id}")
+        return dead

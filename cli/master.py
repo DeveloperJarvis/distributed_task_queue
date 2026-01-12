@@ -35,4 +35,31 @@
 # --------------------------------------------------
 # imports
 # --------------------------------------------------
+# import os
+# import sys
 
+# PROJECT_ROOT = os.path.abspath(
+#     os.path.join(os.path.dirname(__file__), "..")
+# )
+# sys.path.insert(0, PROJECT_ROOT)
+
+from utils.logger import setup_logging
+from config.settings import Settings
+
+PROJECT_DIR = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "..")
+)
+logfile_path = os.path.join(PROJECT_DIR, "logs", "dtq.log")
+
+setup_logging(logfile_path, Settings.LOG_LEVEL)
+
+from master.master_server import MasterServer
+
+
+def main():
+    master = MasterServer()
+    master.start()
+
+
+if __name__ == "__main__":
+    main()

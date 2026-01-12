@@ -1,5 +1,11 @@
 # setup.py:
-
+from setuptools import setup, find_packages
+setup(
+    name="distributed_task_queue",
+    version="0.1.0",
+    packages=find_packages(),
+    python_requires=">=3.9",
+)
 
 
 # cli\__init__.py:
@@ -7,11 +13,36 @@
 
 
 # cli\master.py:
-
+from utils.logger import setup_logging
+from config.settings import Settings
+PROJECT_DIR = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "..")
+)
+logfile_path = os.path.join(PROJECT_DIR, "logs", "dtq.log")
+setup_logging(logfile_path, Settings.LOG_LEVEL)
+from master.master_server import MasterServer
+def main():
+    master = MasterServer()
+    master.start()
+if __name__ == "__main__":
+    main()
 
 
 # cli\worker.py:
-
+from utils.logger import setup_logging
+from config.settings import Settings
+PROJECT_DIR = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "..")
+)
+logfile_path = os.path.join(PROJECT_DIR, "logs", "dtq.log")
+setup_logging(logfile_path, Settings.LOG_LEVEL)
+from worker.worker_client import WorkerClient
+from master.master_server import MasterServer
+def main():
+    worker = WorkerClient()
+    worker.start()
+if __name__ == "__main__":
+    main()
 
 
 # common\__init__.py:
@@ -141,7 +172,32 @@ class Settings:
 
 
 # examples\simple_task.py:
-
+import os
+import sys
+import time
+import threading
+from utils.logger import setup_logging
+from config.settings import Settings
+PROJECT_DIR = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "..")
+)
+logfile_path = os.path.join(PROJECT_DIR, "logs", "dtq.log")
+setup_logging(logfile_path, Settings.LOG_LEVEL)
+from master.master_server import MasterServer
+from worker.worker_client import WorkerClient
+from common.models import Job
+def task():
+    return "hello world"
+master = MasterServer()
+worker = WorkerClient()
+worker.start(master)
+master.register_worker(worker)
+threading.Thread(target=master.start, daemon=True).start()
+job = Job(job_id="job1", payload=task)
+master.submit_job(job)
+time.sleep(0.5)
+print("STATUS: ", job.status)
+print("RESULT: ", getattr(job, "result", None))
 
 
 # master\__init__.py:
@@ -167,40 +223,104 @@ class MasterAPI:
 
 
 # master\dispatcher.py:
-from common.protocol import MessageType
+from common.models import JobStatus
+from utils.logger import Logger
 class Dispatcher:
     """
     Sends jobs to workers over the chosen transport.
     """
     def __init__(self, worker_registry):
+        self.log = Logger("Dispatcher")
         self.worker_registry = worker_registry
     def dispatch(self, job):
         worker = self.worker_registry.select_worker()
         if not worker:
+            self.log.warning("No active worker found")
             return False
+        job.assigned_worker = worker.worker_id
+        job.status = JobStatus.RUNNING
+        worker.enqueue(job)
+        self.log.info(f"Assigned job {job.job_id} to worker {worker.worker_id}")
         return True
 
 
 # master\master_server.py:
+import time
 from master.scheduler import Scheduler
 from master.dispatcher import Dispatcher
 from master.worker_registry import WorkerRegistry
 from master.retry_manager import RetryManager
+from common.models import JobStatus
+from utils.logger import Logger
+from config.settings import Settings
+from storage.memory_store import MemoryStore
+from networking.rest.server import RestServer
 class MasterServer:
     """
     Coordinates all master-side components.
     """
     def __init__(self):
+        self.log = Logger("MasterServer")
         self.worker_registry = WorkerRegistry()
         self.scheduler = Scheduler(self.worker_registry)
         self.disptcher = Dispatcher(self.worker_registry)
         self.retry_manager = RetryManager()
+        self.running = False
+        self.running_jobs = {}
+        self.store = MemoryStore()
+    def register_worker(self, worker):
+        self.worker_registry.register_worker(worker)
+    def submit_job(self, job):
+        self.store.save_job(job)
+        self.scheduler.submit_job(job)
     def start(self):
         """
         Starts the master process and background services.
         """
+        self.running = True
         self.scheduler.start()
-        self.retry_manager.start()
+        self.log.info("Master started")
+        RestServer(
+            Settings.MASTER_HOST,
+            Settings.MASTER_PORT,
+            self
+        ).start()
+        while self.running:
+            self.worker_registry.reap_dead_workers()
+            job = self.scheduler.select_next_job()
+            if not job:
+                time.sleep(0.05)
+                continue
+            self.log.info(f"Dispatching job {job.job_id}")
+            dispatched = self.disptcher.dispatch(job)
+            if not dispatched:
+                self.log.warning("No workers available, re-queueing job")
+                self.scheduler.submit_job(job)
+                continue
+            if dispatched:
+                self.running_jobs[job.job_id] = job
+            while job.status == JobStatus.RUNNING:
+                time.sleep(0.01)
+            if job.status == JobStatus.COMPLETED:
+                self.store.update_job(job)
+                self.log.info(f"Job {job.job_id} completed")
+            if job.status == JobStatus.FAILED:
+                self.log.error(f"Job {job.job_id} failed, scheduling retry")
+                self.retry_manager.schedule_retry(job)
+            self.retry_manager.process(self.scheduler)
+            dead_workers = self.worker_registry.reap_dead_workers()
+            for worker_id in dead_workers:
+                self._requeue_jobs_from_worker(worker_id)
+    def _requeue_jobs_from_worker(self, worker_id):
+        for job in list(self.running_jobs.values()):
+            if job.assigned_worker == worker_id:
+                job.status = JobStatus.QUEUED
+                job.assigned_worker = None
+                self.scheduler.submit_job(job)
+                del self.running_jobs[job.job_id]
+    def regiser_worker(self, worker):
+        self.worker_registry.register_worker(worker)
+        self.store.save_worker(worker)
 
 
 # master\retry_manager.py:
@@ -213,32 +333,39 @@ class RetryManager:
     def __init__(self):
         self.retry_queue = []
     def schedule_retry(self, job):
+        if job.retries >= job.max_retries:
+            job.status = JobStatus.DEAD_LETTER
+            return
+        job.retries += 1
         job.status = JobStatus.RETRY_QUEUED
         self.retry_queue.append(job)
-    def start(self):
-        """
-        Background retry loop.
-        """
-        pass
+    def process(self, scheduler):
+        for job in list(self.retry_queue):
+            self.retry_queue.remove(job)
+            scheduler.submit_job(job)
 
 
 # master\scheduler.py:
+import time
 from common.models import Job, JobStatus
+from utils.logger import Logger
 class Scheduler:
     """
     Responsible for selecting jobs and assigning them to workers.
     """
     def __init__(self, worker_registry):
+        self.log = Logger("Scheduler")
         self.worker_registry = worker_registry
         self.pending_jobs = []
+        self.running = False
     def submit_job(self, job: Job):
         job.status = JobStatus.QUEUED
         self.pending_jobs.append(job)
+        self.log.debug(f"Job queued: {job.job_id}")
     def start(self):
-        """
-        Background scheduling loop.
-        """
-        pass
+        self.running = True
+    def stop(self):
+        self.running = False
     def select_next_job(self):
         if not self.pending_jobs:
             return None
@@ -248,22 +375,68 @@ class Scheduler:
 # master\worker_registry.py:
 import time
 from common.models import Worker, WorkStatus
+from utils.logger import Logger
+from config.settings import Settings
 class WorkerRegistry:
     """
     Maintains worker state and availability.
     """
     def __init__(self):
+        self.log = Logger("WorkerRegistry")
         self.workers = {}
-    def register_worker(self, worker_id):
-        self.workers[worker_id] = Worker(worker_id)
+    def register_worker(self, worker):
+        self.workers[worker.worker_id] = worker
+        self.log.info(f"Worker registered: {worker.worker_id}")
     def heartbeat(self, worker_id):
-        if worker_id in self.workers:
-            self.workers[worker_id].last_heartbeat = time.time()
+        worker = self.workers.get(worker_id)
+        if worker:
+            worker.last_heartbeat = time.time()
+            self.log.debug(f"Heartbeat received from {worker_id}")
     def select_worker(self):
         for worker in self.workers.values():
             if worker.status == WorkStatus.ACTIVE:
                 return worker
         return None
+    def reap_dead_workers(self):
+        now = time.time()
+        dead = []
+        for worker in self.workers.values():
+            if (
+                worker.status == WorkStatus.ACTIVE
+                and now - worker.last_heartbeat > Settings.WORKER_DEAD_TIMEOUT
+            ):
+                worker.status = WorkStatus.DEAD
+                dead.append(worker.worker_id)
+                self.log.warning(f"Worker marked DEAD: {worker.worker_id}")
+        return dead
+
+
+# master_async\__init__.py:
+
+
+
+# master_async\api.py:
+
+
+
+# master_async\dispatcher.py:
+
+
+
+# master_async\master_async_server.py:
+
+
+
+# master_async\retry_manager.py:
+
+
+
+# master_async\scheduler.py:
+
+
+
+# master_async\worker_registry.py:
+
 
 
 # networking\__init__.py:
@@ -292,19 +465,46 @@ class RestClient:
 
 
 # networking\rest\server.py:
+from common.models import Job
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
 class RestServer:
     """
     HTTP server for handling REST requests.
     """
-    def __init__(self, host, port, handler):
+    def __init__(self, host, port, master):
         self.host = host
         self.port = port
-        self.handler = handler
+        self.master = master
+        self.server = HTTPServer((host, port), self._handler())
+    def _handler(self):
+        master = self.master
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                if self.path == "/submit":
+                    length = int(self.headers["Content-Length"])
+                    body = json.loads(self.rfile.read(length))
+                    job = Job(
+                        job_id=body["job_id"],
+                        payload=lambda: body["payload"]
+                    )
+            def do_GET(self):
+                if self.path.startswith("/job/"):
+                    job_id = self.path.split("/")[-1]
+                    job = master.store.get_job(job_id)
+                    self._send(job.__dict__ if job else 
+                               {"error": "not found"})
+            def _send(self, data):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps(data).encode())
+        return Handler
     def start(self):
         """
         Start REST server loop.
         """
-        pass
+        self.server.serve_forever()
 
 
 # networking\socket\__init__.py:
@@ -343,6 +543,34 @@ class SocketServer:
         Accept connections and handle messages.
         """
         pass
+
+
+# networking_async\__init__.py:
+
+
+
+# networking_async\rest\__init__.py:
+
+
+
+# networking_async\rest\client.py:
+
+
+
+# networking_async\rest\server.py:
+
+
+
+# networking_async\socket\__init__.py:
+
+
+
+# networking_async\socket\client.py:
+
+
+
+# networking_async\socket\server.py:
+
 
 
 # storage\__init__.py:
@@ -509,20 +737,23 @@ class StoppableThread(threading.Thread):
 
 # utils\logger.py:
 import logging
+import os
+def setup_logging(logfile_path: str, level: str = "INFO"):
+    os.makedirs(os.path.dirname(logfile_path), exist_ok=True)
+    logging.basicConfig(
+        level=level,
+        format="[%(asctime)s] [%(levelname)s] %(name)s: %(message)s",
+        handlers=[
+            logging.FileHandler(logfile_path),
+            logging.StreamHandler(),
+        ]
+    )
 class Logger:
     """
     Thin wrapper around Python's logging module.
     """
-    def __init__(self, name: str, level: str = "INFO"):
+    def __init__(self, name: str):
         self.logger = logging.getLogger(name)
-        self.logger.setLevel(level)
-        if not self.logger.handlers:
-            handler = logging.StreamHandler()
-            formatter = logging.Formatter(
-                "[%(asctime)s] [%(levelname)s] %(name)s: %(message)s"
-            )
-            handler.setFormatter(formatter)
-            self.logger.addHandler(handler)
     def info(self, message: str):
         self.logger.info(message)
     def warning(self, message: str):
@@ -552,22 +783,168 @@ def sleep(seconds: float):
 
 
 # worker\executor.py:
-
+import threading
+import traceback
+from common.models import JobStatus
+from utils.logger import Logger
+class WorkerExecutor(threading.Thread):
+    """
+    Executes tasks received from the Master.
+    """
+    def __init__(self, worker):
+        super().__init__(daemon=True)
+        self.log = Logger(f"WorkerExecutor[{worker.worker_id}]")
+        self.worker = worker
+    def run(self):
+        while True:
+            job = self.worker.queue.get()
+            if not job:
+                continue
+            try:
+                self.log.info(f"Executing job {job.job_id}")
+                job.status = JobStatus.RUNNING
+                result = job.payload()
+                job.result = result
+                job.status = JobStatus.COMPLETED
+                self.log.info(f"Job {job.job_id} finished")
+            except Exception:
+                job.error = traceback.format_exc()
+                job.status = JobStatus.FAILED
+                self.log.error(f"Job {job.job_id} failed\n{job.error}")
 
 
 # worker\heartbeat.py:
-
+import time
+class Heartbeat:
+    """
+    Sends periodic heartbeat messages to the Master
+    """
+    def __init__(self, client, interval=5):
+        self.client = client
+        self.interval = interval
+    def run(self, stop_event):
+        while not stop_event.is_set():
+            self.client.send_heartbeat()
+            time.sleep(self.interval)
 
 
 # worker\local_queue.py:
-
+import queue
+class LocalQueue:
+    """
+    Thread-safe local task buffer.
+    """
+    def __init__(self):
+        self.queue = queue.Queue()
+    def put(self, job):
+        self.queue.put(job)
+    def get(self, timeout=1):
+        try:
+            return self.queue.get(timeout=timeout)
+        except queue.Empty:
+            return None
+    def size(self):
+        return self.queue.qsize()
 
 
 # worker\result_reporter.py:
-
+class ResultReporter:
+    """
+    Reports task results back to the Master.
+    """
+    def __init__(self, client, retry_manager):
+        self.client = client
+        self.retry_manager = retry_manager
+    def report(self, result):
+        """
+        Report result with retry support.
+        """
+        pass
 
 
 # worker\worker_client.py:
+import uuid
+from worker.local_queue import LocalQueue
+from worker.executor import WorkerExecutor
+from common.models import Worker
+import threading
+import time
+from config.settings import Settings
+from utils.logger import Logger
+class WorkerClient(Worker):
+    """
+    Handles communication with the Master node.
+    """
+    def __init__(self):
+        super().__init__(worker_id=str(uuid.uuid4()))
+        self.queue = LocalQueue()
+        self.executor = WorkerExecutor(self)
+        self.log = Logger(f"WorkerClient[{self.worker_id}]")
+        self._heartbeat_thread = None
+        self._running = False
+        self.executors = [
+            WorkerExecutor(self)
+            for _ in range(Settings.WORKER_CONCURRENCY)
+        ]
+    def register(self, master):
+        """
+        Register worker with the Master.
+        """
+        master.register_worker(self)
+    def fetch_task(self):
+        """
+        Request a new task from the Master.
+        """
+        return None                       
+    def report_result(self, result):
+        """
+        Send task execution result.
+        """
+        pass                                   
+    def start(self, master=None):
+        self._running = True
+        self.executor.start()
+        for exe in self.executors:
+            exe.start()
+        if master:
+            self._heartbeat_thread = threading.Thread(
+                target=self._heartbeat_loop,
+                args=(master,),
+                daemon=True,
+            )
+            self._heartbeat_thread.start()
+    def enqueue(self, job):
+        self.queue.put(job)
+    def send_heartbeat(self, master):
+        master.worker_registry.heartbeat(self.worker_id)
+        self.log.debug("Hearbeat send")
+    def _heartbeat_loop(self, master):
+        while self._running:
+            self.send_heartbeat(master)
+            time.sleep(Settings.WORKER_HEARTBEAT_INTERVAL)
+
+
+# worker_async\__init__.py:
+
+
+
+# worker_async\executor.py:
+
+
+
+# worker_async\heartbeat.py:
+
+
+
+# worker_async\local_queue.py:
+
+
+
+# worker_async\result_reporter.py:
+
+
+
+# worker_async\worker_async_client.py:
 
 
 
