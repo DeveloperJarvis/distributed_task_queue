@@ -6,6 +6,26 @@ This project is designed as an **educational and architectural reference** for d
 
 ---
 
+## How to Run
+
+```bash
+# setup env
+python -m venv .env
+
+# activate env
+.env\Scripts\active # Windows
+# or
+source .env/bin/activate
+
+# run from project root
+pip install -e .
+
+# Run example
+python examples/simple_task.py
+```
+
+---
+
 ## 📌 Features
 
 - Master–Worker architecture

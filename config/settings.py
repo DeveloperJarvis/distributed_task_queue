@@ -94,3 +94,9 @@ class Settings:
     # Logging
     # -----------------------------
     LOG_LEVEL = os.getenv("DIQ_LOG_LEVEL", "INFO")
+
+    # -----------------------------
+    # REDIS
+    # -----------------------------
+    REDIS_HOST = os.getenv("DIQ_REDIS_HOST", "localhost")
+    REDIS_PORT = int(os.getenv("DIQ_REDIS_PORT", "6379"))

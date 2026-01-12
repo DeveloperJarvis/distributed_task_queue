@@ -96,6 +96,7 @@ call :create_py_file "%ROOT%\utils\__init__.py"
 call :create_py_file "%ROOT%\utils\logger.py"
 call :create_py_file "%ROOT%\utils\time_utils.py"
 call :create_py_file "%ROOT%\utils\concurrency.py"
+call :create_py_file "%ROOT%\utils\metrics.py"
 
 call :create_py_file "%ROOT%\worker\__init__.py"
 call :create_py_file "%ROOT%\worker\worker_client.py"

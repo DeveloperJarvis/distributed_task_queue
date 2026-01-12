@@ -39,6 +39,7 @@ from enum import Enum
 from dataclasses import dataclass, field
 from typing import Any, Optional
 import time
+from threading import Event
 
 
 # --------------------------------------------------
@@ -76,6 +77,9 @@ class Job:
     assigned_worker: Optional[str] = None
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
+    _done: Event = field(default_factory=Event, init=False, repr=False)
+    result: Any = None
+    error: Any = None
 
 
 # --------------------------------------------------

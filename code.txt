@@ -5,6 +5,24 @@ setup(
     version="0.1.0",
     packages=find_packages(),
     python_requires=">=3.9",
+    install_requires=[
+    ],
+    extras_require={
+        "redis": [
+            "redis>=5.0.0"
+        ],
+        "dev": [
+            "pytest",
+            "black",
+            "flake8",
+        ],
+    },
+    entry_points={
+        "console_scripts": [
+            "dtq-master=cli.master:main",
+            "dtq-worker=cli.worker:main",
+        ]
+    }
 )
 
 
@@ -13,6 +31,7 @@ setup(
 
 
 # cli\master.py:
+import os
 from utils.logger import setup_logging
 from config.settings import Settings
 PROJECT_DIR = os.path.abspath(
@@ -29,6 +48,7 @@ if __name__ == "__main__":
 
 
 # cli\worker.py:
+import os
 from utils.logger import setup_logging
 from config.settings import Settings
 PROJECT_DIR = os.path.abspath(
@@ -73,6 +93,7 @@ from enum import Enum
 from dataclasses import dataclass, field
 from typing import Any, Optional
 import time
+from threading import Event
 class JobStatus(Enum):
     SUBMITTED = "SUBMITTED"
     QUEUED = "QUEUED"
@@ -95,6 +116,9 @@ class Job:
     assigned_worker: Optional[str] = None
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
+    _done: Event = field(default_factory=Event, init=False, repr=False)
+    result: Any = None
+    error: Any = None
 @dataclass
 class Worker:
     worker_id: str
@@ -161,6 +185,8 @@ class Settings:
         "DIQ_STATE_BACKEND", "memory"                        
     )
     LOG_LEVEL = os.getenv("DIQ_LOG_LEVEL", "INFO")
+    REDIS_HOST = os.getenv("DIQ_REDIS_HOST", "localhost")
+    REDIS_PORT = int(os.getenv("DIQ_REDIS_PORT", "6379"))
 
 
 # examples\batch_tasks.py:
@@ -190,14 +216,14 @@ def task():
     return "hello world"
 master = MasterServer()
 worker = WorkerClient()
+threading.Thread(target=master.start, daemon=True).start()
 worker.start(master)
 master.register_worker(worker)
-threading.Thread(target=master.start, daemon=True).start()
 job = Job(job_id="job1", payload=task)
 master.submit_job(job)
-time.sleep(0.5)
+job._done.wait(timeout=10)
 print("STATUS: ", job.status)
-print("RESULT: ", getattr(job, "result", None))
+print("RESULT: ", job.result)
 
 
 # master\__init__.py:
@@ -251,9 +277,15 @@ from master.dispatcher import Dispatcher
 from master.worker_registry import WorkerRegistry
 from master.retry_manager import RetryManager
 from common.models import JobStatus
-from utils.logger import Logger
 from config.settings import Settings
+from utils.logger import Logger
 from storage.memory_store import MemoryStore
+try:
+    import redis
+    from storage.redis_store import RedisStore
+    REDIS_AVAILABLE = True
+except ImportError:
+    REDIS_AVAILABLE = False
 from networking.rest.server import RestServer
 class MasterServer:
     """
@@ -261,15 +293,29 @@ class MasterServer:
     """
     def __init__(self):
         self.log = Logger("MasterServer")
+        if Settings.STATE_BACKEND == "redis":
+            if not REDIS_AVAILABLE:
+                raise RuntimeError(
+                    "STATE_BACKEND=redis but redis package is not installed."
+                    "Run: pip install redis"
+                )
+            self.log.info("Using Redis state backend")
+            self.store = RedisStore(
+                redis.Redis(
+                    host=getattr(Settings, "REDIS_HOST", "localhost"),
+                    port=getattr(Settings, "REDIS_PORT", 6379),
+                    decode_responses=False,
+                )
+            )
+        else:
+            self.log.info("Using in-memory state backend")
+            self.store = MemoryStore()
         self.worker_registry = WorkerRegistry()
         self.scheduler = Scheduler(self.worker_registry)
-        self.disptcher = Dispatcher(self.worker_registry)
+        self.dispatcher = Dispatcher(self.worker_registry)
         self.retry_manager = RetryManager()
         self.running = False
         self.running_jobs = {}
-        self.store = MemoryStore()
-    def register_worker(self, worker):
-        self.worker_registry.register_worker(worker)
     def submit_job(self, job):
         self.store.save_job(job)
         self.scheduler.submit_job(job)
@@ -292,15 +338,14 @@ class MasterServer:
                 time.sleep(0.05)
                 continue
             self.log.info(f"Dispatching job {job.job_id}")
-            dispatched = self.disptcher.dispatch(job)
+            dispatched = self.dispatcher.dispatch(job)
             if not dispatched:
                 self.log.warning("No workers available, re-queueing job")
                 self.scheduler.submit_job(job)
                 continue
+            job.started_at = time.time()
             if dispatched:
                 self.running_jobs[job.job_id] = job
-            while job.status == JobStatus.RUNNING:
-                time.sleep(0.01)
             if job.status == JobStatus.COMPLETED:
                 self.store.update_job(job)
                 self.log.info(f"Job {job.job_id} completed")
@@ -311,6 +356,7 @@ class MasterServer:
             dead_workers = self.worker_registry.reap_dead_workers()
             for worker_id in dead_workers:
                 self._requeue_jobs_from_worker(worker_id)
+            self._check_timeouts()
     def _requeue_jobs_from_worker(self, worker_id):
         for job in list(self.running_jobs.values()):
             if job.assigned_worker == worker_id:
@@ -318,9 +364,17 @@ class MasterServer:
                 job.assigned_worker = None
                 self.scheduler.submit_job(job)
                 del self.running_jobs[job.job_id]
-    def regiser_worker(self, worker):
+    def register_worker(self, worker):
         self.worker_registry.register_worker(worker)
         self.store.save_worker(worker)
+    def _check_timeouts(self):
+        now = time.time()
+        for job in list(self.running_jobs.values()):
+            if now - job.started_at > Settings.TASK_EXECUTION_TIMEOUT:
+                self.log.error(f"Job timeout: {job.job_id}")
+                job.status = JobStatus.FAILED
+                self.retry_manager.schedule_retry(job)
+                del self.running_jobs[job.job_id]
 
 
 # master\retry_manager.py:
@@ -468,6 +522,7 @@ class RestClient:
 from common.models import Job
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import threading
 class RestServer:
     """
     HTTP server for handling REST requests.
@@ -504,7 +559,10 @@ class RestServer:
         """
         Start REST server loop.
         """
-        self.server.serve_forever()
+        threading.Thread(
+            target=self.server.serve_forever,
+            daemon=True,
+        ).start()
 
 
 # networking\socket\__init__.py:
@@ -613,6 +671,8 @@ class BaseStore(ABC):
 
 # storage\memory_store.py:
 from storage.base import BaseStore
+from common.models import Job, Worker
+from typing import Optional, List
 class MemoryStore(BaseStore):
     """
     In-memory storage backend.
@@ -620,44 +680,74 @@ class MemoryStore(BaseStore):
     def __init__(self):
         self.jobs = {}
         self.workers = {}
-    def save_job(self, job):
+    def save_job(self, job) -> None:
         self.jobs[job.job_id] = job
-    def list_jobs(self):
+    def get_job(self, job_id) -> Optional[Job]:
+        return self.jobs.get(job_id)
+    def list_jobs(self) -> List[Job]:
         return list(self.jobs.values())
-    def update_job(self, job):
+    def update_job(self, job) -> None:
         self.jobs[job.job_id] = job
-    def save_worker(self, worker):
+    def save_worker(self, worker) -> None:
         self.workers[worker.worker_id] = worker
-    def get_worker(self, worker_id):
+    def get_worker(self, worker_id) -> Optional[Worker]:
         return self.workers.get(worker_id)
-    def list_workers(self):
+    def list_workers(self) -> List[Worker]:
         return list(self.workers.values())
 
 
 # storage\redis_store.py:
+import json
 from storage.base import BaseStore
+from common.models import Job, Worker
 class RedisStore(BaseStore):
     """
     Redis-backed storage backend.
     """
     def __init__(self, redis_client):
-        self.redis_client = redis_client
+        self.redis = redis_client
     def _initialize_schema(self):
         pass
     def save_job(self, job):
-        pass
+        key = f"job:{job.job_id}"
+        self.redis.hset(key, mapping=job.__dict__)
+        self.redis.sadd("jobs", job.job_id)
     def get_job(self, job_id):
-        pass
+        data = self.redis.hgetall(f"job:{job_id}")
+        if not data:
+            return None
+        return Job(**self._decode(data))
     def list_jobs(self):
-        pass
+        return [
+            self.get_job(jid.decod())
+            for jid in self.redis.smembers("jobs")
+        ]
     def update_job(self, job):
-        pass
+        self.save_job(job)
     def save_worker(self, worker):
-        pass
+        key = f"worker:{worker.worker_id}"
+        self.redis.hset(key, mapping=worker.__dict__)
+        self.redis.sadd("workers", worker.worker_id)
     def get_worker(self, worker_id):
-        pass
+        data = self.redis.hgetall(f"worker:{worker_id}")
+        if not data:
+            return None
+        return Worker(**self._decode(data))
     def list_workers(self):
-        pass
+        return [
+            self.get_worker(w.decode())
+            for w in self.redis.smembers("workers")
+        ]
+    def _decode(self, data):
+        return {k.decode(): self._auto(v.decode()) 
+                for k, v in data.items()}
+    def _auto(self, v):
+        for cast in (int, float):
+            try:
+                return cast(v)
+            except ValueError:
+                pass
+        return v
 
 
 # storage\sqlite_store.py:
@@ -764,6 +854,19 @@ class Logger:
         self.logger.debug(message)
 
 
+# utils\metrics.py:
+from prometheus_client import Counter, Gauge, Histogram
+jobs_total = Counter("dtq_jobs_total", "Total jobs submitted")
+jobs_completed = Counter("dtq_jobs_completed", "Completed jobs")
+jobs_failed = Counter("dtq_jobs_failed", "Failed jobs")
+workers_active = Gauge("dtq_workers_active", "Active workers")
+queue_depth = Gauge("dtq_queue_depth", "Pending jobs")
+job_duration = Histogram(
+    "dtq_job_duration_seconds",
+    "Job execution time"
+)
+
+
 # utils\time_utils.py:
 import time
 def now() -> float:
@@ -797,8 +900,8 @@ class WorkerExecutor(threading.Thread):
         self.worker = worker
     def run(self):
         while True:
-            job = self.worker.queue.get()
-            if not job:
+            job = self.worker.queue.get(timeout=1)
+            if job is None:
                 continue
             try:
                 self.log.info(f"Executing job {job.job_id}")
@@ -806,10 +909,12 @@ class WorkerExecutor(threading.Thread):
                 result = job.payload()
                 job.result = result
                 job.status = JobStatus.COMPLETED
+                job._done.set()
                 self.log.info(f"Job {job.job_id} finished")
             except Exception:
                 job.error = traceback.format_exc()
                 job.status = JobStatus.FAILED
+                job._done.set()
                 self.log.error(f"Job {job.job_id} failed\n{job.error}")
 
 
@@ -878,7 +983,6 @@ class WorkerClient(Worker):
     def __init__(self):
         super().__init__(worker_id=str(uuid.uuid4()))
         self.queue = LocalQueue()
-        self.executor = WorkerExecutor(self)
         self.log = Logger(f"WorkerClient[{self.worker_id}]")
         self._heartbeat_thread = None
         self._running = False
@@ -886,6 +990,7 @@ class WorkerClient(Worker):
             WorkerExecutor(self)
             for _ in range(Settings.WORKER_CONCURRENCY)
         ]
+        self.master = None
     def register(self, master):
         """
         Register worker with the Master.
@@ -903,24 +1008,28 @@ class WorkerClient(Worker):
         pass                                   
     def start(self, master=None):
         self._running = True
-        self.executor.start()
+        self.master = master
         for exe in self.executors:
             exe.start()
         if master:
             self._heartbeat_thread = threading.Thread(
                 target=self._heartbeat_loop,
-                args=(master,),
                 daemon=True,
             )
             self._heartbeat_thread.start()
     def enqueue(self, job):
         self.queue.put(job)
-    def send_heartbeat(self, master):
-        master.worker_registry.heartbeat(self.worker_id)
+    def send_heartbeat(
+            self,
+        ):
+        if self.master:
+            self.master.worker_registry.heartbeat(self.worker_id)
         self.log.debug("Hearbeat send")
-    def _heartbeat_loop(self, master):
+    def _heartbeat_loop(
+            self,
+        ):
         while self._running:
-            self.send_heartbeat(master)
+            self.send_heartbeat()
             time.sleep(Settings.WORKER_HEARTBEAT_INTERVAL)
 
 

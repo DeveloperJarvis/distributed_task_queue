@@ -64,18 +64,21 @@ def task():
     return "hello world"
 
 master = MasterServer()
-
 worker = WorkerClient()
+
+# Start master FIRST (dispatch loop must run)
+threading.Thread(target=master.start, daemon=True).start()
+
+# Register + start worker
 worker.start(master)
 master.register_worker(worker)
 
-threading.Thread(target=master.start, daemon=True).start()
-
+# Submit job
 job = Job(job_id="job1", payload=task)
 master.submit_job(job)
 
-time.sleep(0.5)
+# time.sleep(0.5)
+job._done.wait(timeout=10)
 
 print("STATUS: ", job.status)
-print("RESULT: ", getattr(job, "result", None))
-
+print("RESULT: ", job.result)

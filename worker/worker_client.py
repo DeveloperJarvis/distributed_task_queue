@@ -56,7 +56,7 @@ class WorkerClient(Worker):
     def __init__(self):
         super().__init__(worker_id=str(uuid.uuid4()))
         self.queue = LocalQueue()
-        self.executor = WorkerExecutor(self)
+        # self.executor = WorkerExecutor(self)
         self.log = Logger(f"WorkerClient[{self.worker_id}]")
         self._heartbeat_thread = None
         self._running = False
@@ -64,6 +64,7 @@ class WorkerClient(Worker):
             WorkerExecutor(self)
             for _ in range(Settings.WORKER_CONCURRENCY)
         ]
+        self.master = None
     
     def register(self, master):
         """
@@ -85,7 +86,8 @@ class WorkerClient(Worker):
 
     def start(self, master=None):
         self._running = True
-        self.executor.start()
+        self.master = master
+        # self.executor.start()
 
         for exe in self.executors:
             exe.start()
@@ -93,7 +95,7 @@ class WorkerClient(Worker):
         if master:
             self._heartbeat_thread = threading.Thread(
                 target=self._heartbeat_loop,
-                args=(master,),
+                # args=(master,),
                 daemon=True,
             )
             self._heartbeat_thread.start()
@@ -101,11 +103,21 @@ class WorkerClient(Worker):
     def enqueue(self, job):
         self.queue.put(job)
     
-    def send_heartbeat(self, master):
-        master.worker_registry.heartbeat(self.worker_id)
+    def send_heartbeat(
+            self,
+            # master
+        ):
+        # master.worker_registry.heartbeat(self.worker_id)
+        if self.master:
+            self.master.worker_registry.heartbeat(self.worker_id)
         self.log.debug("Hearbeat send")
     
-    def _heartbeat_loop(self, master):
+    def _heartbeat_loop(
+            self,
+            # master
+        ):
+        # while self._running:
+        #     self.send_heartbeat(master)
         while self._running:
-            self.send_heartbeat(master)
+            self.send_heartbeat()
             time.sleep(Settings.WORKER_HEARTBEAT_INTERVAL)

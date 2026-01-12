@@ -36,6 +36,8 @@
 # imports
 # --------------------------------------------------
 from storage.base import BaseStore
+from common.models import Job, Worker
+from typing import Optional, List
 
 
 # --------------------------------------------------
@@ -49,21 +51,28 @@ class MemoryStore(BaseStore):
     def __init__(self):
         self.jobs = {}
         self.workers = {}
-
-    def save_job(self, job):
-        self.jobs[job.job_id] = job
     
-    def list_jobs(self):
+    # ----------- Job methods -----------
+
+    def save_job(self, job) -> None:
+        self.jobs[job.job_id] = job
+
+    def get_job(self, job_id) -> Optional[Job]:
+        return self.jobs.get(job_id)
+    
+    def list_jobs(self) -> List[Job]:
         return list(self.jobs.values())
     
-    def update_job(self, job):
+    def update_job(self, job) -> None:
         self.jobs[job.job_id] = job
     
-    def save_worker(self, worker):
+    # ----------- Worker methods -----------
+
+    def save_worker(self, worker) -> None:
         self.workers[worker.worker_id] = worker
     
-    def get_worker(self, worker_id):
+    def get_worker(self, worker_id) -> Optional[Worker]:
         return self.workers.get(worker_id)
     
-    def list_workers(self):
+    def list_workers(self) -> List[Worker]:
         return list(self.workers.values())

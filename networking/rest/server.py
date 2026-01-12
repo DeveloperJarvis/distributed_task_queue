@@ -38,6 +38,7 @@
 from common.models import Job
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import threading
 
 
 # --------------------------------------------------
@@ -86,4 +87,7 @@ class RestServer:
         """
         Start REST server loop.
         """
-        self.server.serve_forever()
+        threading.Thread(
+            target=self.server.serve_forever,
+            daemon=True,
+        ).start()

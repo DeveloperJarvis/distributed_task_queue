@@ -56,8 +56,8 @@ class WorkerExecutor(threading.Thread):
     
     def run(self):
         while True:
-            job = self.worker.queue.get()
-            if not job:
+            job = self.worker.queue.get(timeout=1)
+            if job is None:
                 continue
 
             try:
@@ -66,8 +66,10 @@ class WorkerExecutor(threading.Thread):
                 result = job.payload()
                 job.result = result
                 job.status = JobStatus.COMPLETED
+                job._done.set()
                 self.log.info(f"Job {job.job_id} finished")
             except Exception:
                 job.error = traceback.format_exc()
                 job.status = JobStatus.FAILED
+                job._done.set()
                 self.log.error(f"Job {job.job_id} failed\n{job.error}")

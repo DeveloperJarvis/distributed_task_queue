@@ -56,21 +56,49 @@ class RedisStore(BaseStore):
 
     def save_job(self, job):
         key = f"job:{job.job_id}"
+        self.redis.hset(key, mapping=job.__dict__)
+        self.redis.sadd("jobs", job.job_id)
 
     def get_job(self, job_id):
-        pass
+        data = self.redis.hgetall(f"job:{job_id}")
+        if not data:
+            return None
+        return Job(**self._decode(data))
 
     def list_jobs(self):
-        pass
+        return [
+            self.get_job(jid.decod())
+            for jid in self.redis.smembers("jobs")
+        ]
 
     def update_job(self, job):
-        pass
+        self.save_job(job)
 
     def save_worker(self, worker):
-        pass
+        key = f"worker:{worker.worker_id}"
+        self.redis.hset(key, mapping=worker.__dict__)
+        self.redis.sadd("workers", worker.worker_id)
 
     def get_worker(self, worker_id):
-        pass
+        data = self.redis.hgetall(f"worker:{worker_id}")
+        if not data:
+            return None
+        return Worker(**self._decode(data))
 
     def list_workers(self):
-        pass
+        return [
+            self.get_worker(w.decode())
+            for w in self.redis.smembers("workers")
+        ]
+    
+    def _decode(self, data):
+        return {k.decode(): self._auto(v.decode()) 
+                for k, v in data.items()}
+    
+    def _auto(self, v):
+        for cast in (int, float):
+            try:
+                return cast(v)
+            except ValueError:
+                pass
+        return v

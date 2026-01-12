@@ -36,16 +36,26 @@
 # imports
 # --------------------------------------------------
 import time
+
 from master.scheduler import Scheduler
 from master.dispatcher import Dispatcher
 from master.worker_registry import WorkerRegistry
 from master.retry_manager import RetryManager
-from common.models import JobStatus
-from utils.logger import Logger
-from config.settings import Settings
-from storage.memory_store import MemoryStore
-from networking.rest.server import RestServer
 
+from common.models import JobStatus
+from config.settings import Settings
+from utils.logger import Logger
+
+from storage.memory_store import MemoryStore
+
+try:
+    import redis
+    from storage.redis_store import RedisStore
+    REDIS_AVAILABLE = True
+except ImportError:
+    REDIS_AVAILABLE = False
+
+from networking.rest.server import RestServer
 
 # --------------------------------------------------
 # master server
@@ -57,16 +67,38 @@ class MasterServer:
 
     def __init__(self):
         self.log = Logger("MasterServer")
+
+        # ------------------------------
+        # State backend selection
+        # ------------------------------
+        if Settings.STATE_BACKEND == "redis":
+            if not REDIS_AVAILABLE:
+                raise RuntimeError(
+                    "STATE_BACKEND=redis but redis package is not installed."
+                    "Run: pip install redis"
+                )
+            self.log.info("Using Redis state backend")
+            self.store = RedisStore(
+                redis.Redis(
+                    host=getattr(Settings, "REDIS_HOST", "localhost"),
+                    port=getattr(Settings, "REDIS_PORT", 6379),
+                    decode_responses=False,
+                )
+            )
+        else:
+            self.log.info("Using in-memory state backend")
+            self.store = MemoryStore()
+
+        # ------------------------------
+        # Core components
+        # ------------------------------
         self.worker_registry = WorkerRegistry()
         self.scheduler = Scheduler(self.worker_registry)
-        self.disptcher = Dispatcher(self.worker_registry)
+        self.dispatcher = Dispatcher(self.worker_registry)
         self.retry_manager = RetryManager()
+
         self.running = False
         self.running_jobs = {}
-        self.store = MemoryStore()
-    
-    def register_worker(self, worker):
-        self.worker_registry.register_worker(worker)
     
     def submit_job(self, job):
         self.store.save_job(job)
@@ -97,18 +129,20 @@ class MasterServer:
 
             self.log.info(f"Dispatching job {job.job_id}")
 
-            dispatched = self.disptcher.dispatch(job)
+            dispatched = self.dispatcher.dispatch(job)
             if not dispatched:
                 self.log.warning("No workers available, re-queueing job")
                 self.scheduler.submit_job(job)
                 continue
-
+            
+            job.started_at = time.time()
             if dispatched:
                 self.running_jobs[job.job_id] = job
             
             # WAIT for worker to finish
-            while job.status == JobStatus.RUNNING:
-                time.sleep(0.01)
+            # while job.status == JobStatus.RUNNING:
+            #     time.sleep(0.01)
+            # job._done.set()
             
             if job.status == JobStatus.COMPLETED:
                 self.store.update_job(job)
@@ -123,6 +157,8 @@ class MasterServer:
             dead_workers = self.worker_registry.reap_dead_workers()
             for worker_id in dead_workers:
                 self._requeue_jobs_from_worker(worker_id)
+            
+            self._check_timeouts()
         
     def _requeue_jobs_from_worker(self, worker_id):
         for job in list(self.running_jobs.values()):
@@ -132,6 +168,16 @@ class MasterServer:
                 self.scheduler.submit_job(job)
                 del self.running_jobs[job.job_id]
     
-    def regiser_worker(self, worker):
+    def register_worker(self, worker):
         self.worker_registry.register_worker(worker)
         self.store.save_worker(worker)
+    
+    def _check_timeouts(self):
+        now = time.time()
+        for job in list(self.running_jobs.values()):
+            if now - job.started_at > Settings.TASK_EXECUTION_TIMEOUT:
+                self.log.error(f"Job timeout: {job.job_id}")
+                job.status = JobStatus.FAILED
+                self.retry_manager.schedule_retry(job)
+                del self.running_jobs[job.job_id]
+

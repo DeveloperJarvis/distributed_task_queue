@@ -43,4 +43,26 @@ setup(
     version="0.1.0",
     packages=find_packages(),
     python_requires=">=3.9",
+
+    install_requires=[
+        # code deps only (keep minimal)
+    ],
+
+    extras_require={
+        "redis": [
+            "redis>=5.0.0"
+        ],
+        "dev": [
+            "pytest",
+            "black",
+            "flake8",
+        ],
+    },
+
+    entry_points={
+        "console_scripts": [
+            "dtq-master=cli.master:main",
+            "dtq-worker=cli.worker:main",
+        ]
+    }
 )
